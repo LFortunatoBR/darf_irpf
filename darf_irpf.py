@@ -299,7 +299,6 @@ def calcular_imposto_progressivo(base_calculo: float, faixas: List[Dict[str, Any
     if base_calculo <= 0:
         return 0.0, 0.0
 
-    # Ordena garantindo que limite None (última faixa) fique no final
     faixas_ord = sorted(
         faixas,
         key=lambda x: float("inf") if x.get("limite") in (None, "", 0) else float(x["limite"]),
@@ -330,6 +329,8 @@ def calcular_darf_anual_mes_a_mes(
     Calcula o DARF (Carnê-Leão 0190) de janeiro a dezembro para o ano escolhido.
     - Apenas recebimentos de PF entram na base do Carnê-Leão mensal.
     - Recebimentos de PJ são consolidados à parte (IRRF retido na fonte).
+    - Um mesmo imóvel pode mudar de PJ para PF (ou vice-versa) no meio do ano:
+      cada lançamento respeita o tipo vigente na data daquele recebimento.
     - Acumula DARF menor que R$ 10,00 para o mês subsequente.
     """
     linhas = []
@@ -393,7 +394,6 @@ def calcular_darf_anual_mes_a_mes(
             darf_competencia = 0.0
             regra_nome = regra["nome"] if regra else "-"
 
-        # Regra do DARF mínimo de R$ 10,00
         acumulado_anterior = round(acumulado_menor_10, 2)
         total_devido_mes = round(darf_competencia + acumulado_anterior, 2)
         if 0 < total_devido_mes < 10.00:
@@ -663,11 +663,10 @@ def gerar_pdf_a4(
             brl(row["Rend_Trib_PJ"]),
             brl(row["IRRF_PJ"]),
         ]
-        for ( _, larg, align), v in zip(colunas, vals):
+        for (_, larg, align), v in zip(colunas, vals):
             pdf.cell(larg, 6.2, _pdf_safe(v), border=1, align=align, fill=fill)
         pdf.ln(6.2)
 
-    # Linha de Totais
     pdf.set_font("Helvetica", "B", 7.8)
     pdf.set_fill_color(230, 236, 245)
     totais = [
@@ -736,7 +735,7 @@ def gerar_pdf_a4(
         pdf.cell(50, 6.8, _pdf_safe(f"{v_comp} "), border=1, align="R", fill=fill)
         pdf.ln(6.8)
 
-    # 4. DETALHAMENTO POR LANÇAMENTO (NOVA PÁGINA SE HOUVER REGISTROS)
+    # 4. DETALHAMENTO POR LANÇAMENTO
     lanc_ano = [l for l in lancamentos if int(l["ano"]) == ano]
     if lanc_ano:
         pdf.add_page()
@@ -793,6 +792,8 @@ def main():
     if not verificar_login():
         st.stop()
 
+    st.session_state.setdefault("lanc_form_ver", 0)
+
     try:
         inicializar_banco()
     except Exception as exc:
@@ -820,12 +821,10 @@ def main():
             st.session_state["autenticado"] = False
             st.rerun()
 
-    # Garante regra anual correspondente ao ano selecionado
     regra_anual_atual = next((r for r in regras_anuais if int(r["ano_calendario"]) == ano_selecionado), None)
     if not regra_anual_atual and regras_anuais:
         regra_anual_atual = regras_anuais[-1]
 
-    # Carrega parâmetros anuais do usuário
     param_rows = run_query(
         "SELECT * FROM parametros_anuais_usuario WHERE ano_calendario = %s", (ano_selecionado,)
     )
@@ -844,7 +843,6 @@ def main():
     df_mensal = calcular_darf_anual_mes_a_mes(lancamentos, regras_mensais, ano_selecionado)
     projecao_anual = calcular_projecao_irpf_anual(df_mensal, regra_anual_atual, param_usuario)
 
-    # Abas principais
     abas = st.tabs(
         [
             "📥 Lançamentos (PF e PJ)",
@@ -863,11 +861,21 @@ def main():
         st.subheader(f"Registro de Aluguéis Recebidos — {ano_selecionado}")
         st.caption(
             "Lance cada recebimento mensal. Para inquilinos **PF**, o valor entra no DARF Carnê-Leão. "
-            "Para inquilinos **PJ**, informe o IRRF retido na fonte (se houver) para abatimento na DIRPF anual."
+            "Para inquilinos **PJ**, informe o IRRF retido na fonte (se houver) para abatimento na DIRPF anual. "
+            "Um mesmo imóvel pode mudar de **PJ para PF** (ou vice-versa) em qualquer mês do ano."
         )
 
+        msg_ok = st.session_state.pop("msg_lanc_ok", None)
+        if msg_ok:
+            st.success(msg_ok)
+
         opcoes_imoveis = ["(Digitar manualmente)"] + [i["nome_imovel"] for i in imoveis]
-        imovel_sel = st.selectbox("Selecionar imóvel cadastrado (preenche administradora e %)", opcoes_imoveis)
+        sel_col1, sel_col2 = st.columns([2.2, 1.0])
+        imovel_sel = sel_col1.selectbox(
+            "Selecionar imóvel cadastrado (preenche administradora, taxa e tipo atuais)",
+            opcoes_imoveis,
+        )
+        modo_taxa = sel_col2.radio("Taxa Administradora em:", ["% do Bruto", "R$ (Valor fixo)"], horizontal=True)
 
         imovel_default = ""
         admin_default = ""
@@ -878,31 +886,52 @@ def main():
             imovel_default = obj["nome_imovel"]
             admin_default = obj["administradora"] or ""
             taxa_pct_default = float(obj["taxa_padrao_pct"] or 0.0)
-            tipo_default = obj["tipo_inquilino_padrao"] or "PF"
+            tipo_default = obj["tipo_inquilino_padrao"] if obj["tipo_inquilino_padrao"] in ("PF", "PJ") else "PF"
 
-        with st.form("form_novo_lancamento", clear_on_submit=True):
-            c1, c2, c3, c4 = st.columns([1.2, 1.8, 1.5, 1.0])
+        ver = st.session_state["lanc_form_ver"]
+        k_suf = f"{ver}_{imovel_sel}_{admin_default}_{taxa_pct_default}_{tipo_default}_{modo_taxa}"
+
+        with st.form("form_novo_lancamento", clear_on_submit=False):
+            c1, c2, c3, c4 = st.columns([1.2, 2.0, 1.4, 0.9])
             data_rec = c1.date_input(
                 "Data do recebimento",
                 value=dt.date(ano_selecionado, dt.date.today().month, min(dt.date.today().day, 28)),
                 format="DD/MM/YYYY",
+                key=f"dt_{ver}",
             )
-            imovel_txt = c2.text_input("Imóvel / Identificação", value=imovel_default, placeholder="Ex: Studio Centro")
-            admin_txt = c3.text_input("Administradora", value=admin_default, placeholder="Ex: Housi / Imobiliária X")
-            tipo_inq = c4.selectbox("Inquilino", ["PF", "PJ"], index=0 if tipo_default == "PF" else 1)
+            imovel_txt = c2.text_input(
+                "Imóvel / Identificação",
+                value=imovel_default,
+                placeholder="Ex: Studio Centro",
+                key=f"imv_{k_suf}",
+            )
+            admin_txt = c3.text_input(
+                "Administradora",
+                value=admin_default,
+                placeholder="Ex: Housi / Imobiliária X",
+                key=f"adm_{k_suf}",
+            )
+            tipo_inq = c4.selectbox(
+                "Inquilino (deste mês)",
+                ["PF", "PJ"],
+                index=0 if tipo_default == "PF" else 1,
+                key=f"tipo_{k_suf}",
+                help="Você pode trocar livremente entre PF e PJ neste mês caso o inquilino tenha mudado.",
+            )
 
-            v1, v2, v3, v4 = st.columns(4)
-            valor_bruto = v1.number_input("Aluguel Bruto (R$)", min_value=0.0, step=50.0, format="%.2f")
-            modo_taxa = v2.radio("Taxa Administradora em:", ["R$ (Valor fixo)", "% do Bruto"], horizontal=True)
-            taxa_input = v3.number_input(
-                "Valor ou % Retido pela Administradora",
+            v1, v2, v3 = st.columns(3)
+            valor_bruto = v1.number_input("Aluguel Bruto (R$)", min_value=0.0, step=50.0, format="%.2f", key=f"bruto_{ver}")
+            rotulo_taxa = "Taxa Retida pela Administradora (%)" if modo_taxa == "% do Bruto" else "Valor Retido pela Administradora (R$)"
+            taxa_input = v2.number_input(
+                rotulo_taxa,
                 min_value=0.0,
                 value=taxa_pct_default if modo_taxa == "% do Bruto" else 0.0,
                 step=1.0,
                 format="%.2f",
+                key=f"taxa_{k_suf}",
             )
-            outras_excl = v4.number_input(
-                "Outras Exclusões (IPTU/Cond. repassados) R$", min_value=0.0, step=10.0, format="%.2f"
+            outras_excl = v3.number_input(
+                "Outras Exclusões (IPTU/Cond. repassados) R$", min_value=0.0, step=10.0, format="%.2f", key=f"excl_{ver}"
             )
 
             d1, d2, d3, d4 = st.columns([1.3, 1.3, 1.0, 1.4])
@@ -911,15 +940,16 @@ def main():
                 min_value=0.0,
                 step=10.0,
                 format="%.2f",
+                key=f"irrf_{ver}",
                 help="Preencha apenas se o inquilino for Pessoa Jurídica e tiver retido imposto na fonte.",
             )
             outras_ded_legais = d2.number_input(
-                "Outras Deduções Legais Mensais (INSS/Pensão) R$", min_value=0.0, step=10.0, format="%.2f"
+                "Outras Deduções Legais Mensais (INSS/Pensão) R$", min_value=0.0, step=10.0, format="%.2f", key=f"ded_{ver}"
             )
-            num_dep = d3.number_input("Dependentes (mês)", min_value=0, max_value=20, step=1, value=0)
-            darf_pago = d4.checkbox("DARF deste mês já pago?")
+            num_dep = d3.number_input("Dependentes (mês)", min_value=0, max_value=20, step=1, value=0, key=f"dep_{ver}")
+            darf_pago = d4.checkbox("DARF deste mês já pago?", key=f"pago_{ver}")
 
-            obs = st.text_input("Observação (opcional)", placeholder="Ex: Referente aluguel mensal + repasse líquido")
+            obs = st.text_input("Observação (opcional)", placeholder="Ex: Referente aluguel mensal + repasse líquido", key=f"obs_{ver}")
             salvar = st.form_submit_button("💾 Salvar Lançamento", use_container_width=True)
 
             if salvar:
@@ -955,8 +985,9 @@ def main():
                             obs.strip(),
                         ),
                     )
-                    st.success(
-                        f"Lançamento salvo! Retenção da administradora: {brl(taxa_calc)} | "
+                    st.session_state["lanc_form_ver"] += 1
+                    st.session_state["msg_lanc_ok"] = (
+                        f"Lançamento ({tipo_inq}) salvo! Retenção da administradora: {brl(taxa_calc)} | "
                         f"Base tributável do aluguel: {brl(max(0.0, valor_bruto - taxa_calc - outras_excl))}."
                     )
                     st.rerun()
@@ -1029,114 +1060,312 @@ def main():
     # ABA 2: ADMINISTRADORA & RETENÇÕES ANTES DO REPASSE
     # ==========================================================================
     with abas[1]:
-        st.subheader("Controle da Administradora Imobiliária (Retenções antes do Repasse)")
+        st.subheader("Controle da Administradora Imobiliária & Imóveis Cadastrados")
         st.caption(
-            "Cadastre seus imóveis e percentuais padrão de administração para agilizar lançamentos, "
-            "além de ajustar rapidamente o valor exato retido pela administradora em cada mês (conferência DIMOB)."
+            "Edite diretamente qualquer imóvel, taxa ou tipo (**PF / PJ**) na tabela abaixo. "
+            "Alterações no cadastro passam a valer para os **próximos lançamentos**, preservando o histórico de meses anteriores "
+            "caso um imóvel mude de PJ para PF (ou vice-versa) no meio do ano fiscal."
         )
 
-        col_cad, col_edit = st.columns([1.05, 1.35])
+        msg_adm = st.session_state.pop("msg_admin_ok", None)
+        if msg_adm:
+            st.success(msg_adm)
 
-        with col_cad:
-            st.markdown("#### Cadastrar / Atualizar Imóvel e Administradora")
-            with st.form("form_imovel"):
-                nome_imv = st.text_input("Nome do Imóvel", placeholder="Ex: Studio Copacabana (1/3)")
-                nome_adm = st.text_input("Nome da Administradora", placeholder="Ex: Housi / QuintoAndar")
-                taxa_pad = st.number_input("Taxa de Administração Padrão (%)", min_value=0.0, max_value=100.0, step=0.5, format="%.2f")
-                tipo_pad = st.selectbox("Perfil Padrão do Inquilino", ["PF", "PJ"])
-                btn_imv = st.form_submit_button("Salvar Cadastro de Imóvel", use_container_width=True)
-                if btn_imv:
-                    if not nome_imv.strip():
-                        st.error("Informe o nome do imóvel.")
-                    else:
-                        run_exec(
-                            """
-                            INSERT INTO imoveis_admin (nome_imovel, administradora, taxa_padrao_pct, tipo_inquilino_padrao)
-                            VALUES (%s, %s, %s, %s)
-                            ON CONFLICT (nome_imovel) DO UPDATE SET
-                                administradora = EXCLUDED.administradora,
-                                taxa_padrao_pct = EXCLUDED.taxa_padrao_pct,
-                                tipo_inquilino_padrao = EXCLUDED.tipo_inquilino_padrao
-                            """,
-                            (nome_imv.strip(), nome_adm.strip(), taxa_pad, tipo_pad),
-                        )
-                        st.success("Imóvel/administradora salvo.")
-                        st.rerun()
+        # 1) TABELA EDITÁVEL DE IMÓVEIS CADASTRADOS (LARGURA TOTAL)
+        st.markdown("#### Imóveis Cadastrados (Edição Direta)")
+        if not imoveis:
+            st.info("Nenhum imóvel cadastrado ainda. Use o formulário abaixo para adicionar o primeiro.")
+        else:
+            df_imv = pd.DataFrame(imoveis)[
+                ["id", "nome_imovel", "administradora", "taxa_padrao_pct", "tipo_inquilino_padrao"]
+            ].copy()
+            df_imv["taxa_padrao_pct"] = df_imv["taxa_padrao_pct"].astype(float)
+            df_imv["tipo_inquilino_padrao"] = df_imv["tipo_inquilino_padrao"].apply(
+                lambda x: x if x in ("PF", "PJ") else "PF"
+            )
+            df_imv["excluir"] = False
 
-            if imoveis:
-                st.markdown("##### Imóveis Cadastrados")
-                st.dataframe(
-                    pd.DataFrame(imoveis)[["nome_imovel", "administradora", "taxa_padrao_pct", "tipo_inquilino_padrao"]].rename(
-                        columns={
-                            "nome_imovel": "Imóvel",
-                            "administradora": "Administradora",
-                            "taxa_padrao_pct": "Taxa (%)",
-                            "tipo_inquilino_padrao": "Tipo",
-                        }
+            mapa_nomes_originais = {int(i["id"]): str(i["nome_imovel"]) for i in imoveis}
+
+            imoveis_editados = st.data_editor(
+                df_imv,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["id"],
+                key="editor_imoveis_cadastrados",
+                column_config={
+                    "id": st.column_config.NumberColumn("ID", width="small"),
+                    "nome_imovel": st.column_config.TextColumn("Imóvel", width="large", required=True),
+                    "administradora": st.column_config.TextColumn("Administradora", width="medium"),
+                    "taxa_padrao_pct": st.column_config.NumberColumn(
+                        "Taxa (%)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        step=0.5,
+                        format="%.2f%%",
+                        width="small",
                     ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
+                    "tipo_inquilino_padrao": st.column_config.SelectboxColumn(
+                        "Tipo Atual",
+                        options=["PF", "PJ"],
+                        required=True,
+                        width="small",
+                        help="Tipo de inquilino vigente para os novos lançamentos (PF ou PJ).",
+                    ),
+                    "excluir": st.column_config.CheckboxColumn("Excluir?", width="small"),
+                },
+            )
 
-        with col_edit:
-            st.markdown(f"#### Ajuste Direto de Retenções da Administradora ({ano_selecionado})")
-            lanc_ano = [l for l in lancamentos if int(l["ano"]) == ano_selecionado]
-            if not lanc_ano:
-                st.info("Lance recebimentos na primeira aba para gerenciar ou ajustar as retenções da administradora.")
-            else:
-                df_adm = pd.DataFrame(lanc_ano)[
-                    ["id", "data_recebimento", "imovel", "administradora", "valor_bruto", "taxa_administradora", "outras_exclusoes"]
-                ].copy()
-                df_adm["valor_bruto"] = df_adm["valor_bruto"].astype(float)
-                df_adm["taxa_administradora"] = df_adm["taxa_administradora"].astype(float)
-                df_adm["outras_exclusoes"] = df_adm["outras_exclusoes"].astype(float)
-                df_adm["pct_retido"] = (
-                    (df_adm["taxa_administradora"] / df_adm["valor_bruto"].replace(0, 1)) * 100.0
-                ).round(2)
+            if st.button("💾 Salvar Alterações na Tabela de Imóveis", use_container_width=True):
+                linhas_ativas = imoveis_editados[~imoveis_editados["excluir"].astype(bool)]
+                nomes_limpos = [str(n or "").strip() for n in linhas_ativas["nome_imovel"]]
+                if any(not n for n in nomes_limpos):
+                    st.error("O nome do imóvel não pode ficar vazio.")
+                elif len(nomes_limpos) != len(set(nomes_limpos)):
+                    st.error("Existem nomes de imóveis duplicados na tabela. Cada imóvel precisa de um nome único.")
+                else:
+                    try:
+                        excluidos = 0
+                        atualizados = 0
+                        for _, row in imoveis_editados.iterrows():
+                            imv_id = int(row["id"])
+                            if bool(row["excluir"]):
+                                run_exec("DELETE FROM imoveis_admin WHERE id = %s", (imv_id,))
+                                excluidos += 1
+                            else:
+                                novo_nome = str(row["nome_imovel"]).strip()
+                                nova_adm = str(row["administradora"] or "").strip()
+                                nova_taxa = round(float(row["taxa_padrao_pct"] or 0.0), 2)
+                                novo_tipo = str(row["tipo_inquilino_padrao"]).strip()
+                                if novo_tipo not in ("PF", "PJ"):
+                                    novo_tipo = "PF"
 
-                editado = st.data_editor(
-                    df_adm,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=["id", "data_recebimento", "imovel", "pct_retido"],
-                    column_config={
-                        "id": "ID",
-                        "data_recebimento": "Data",
-                        "imovel": "Imóvel",
-                        "administradora": "Administradora",
-                        "valor_bruto": st.column_config.NumberColumn("Bruto (R$)", format="R$ %.2f"),
-                        "taxa_administradora": st.column_config.NumberColumn("Retido Admin (R$)", format="R$ %.2f"),
-                        "outras_exclusoes": st.column_config.NumberColumn("IPTU/Cond. (R$)", format="R$ %.2f"),
-                        "pct_retido": st.column_config.NumberColumn("% Efetivo", format="%.2f%%"),
-                    },
-                )
+                                run_exec(
+                                    """
+                                    UPDATE imoveis_admin
+                                    SET nome_imovel = %s,
+                                        administradora = %s,
+                                        taxa_padrao_pct = %s,
+                                        tipo_inquilino_padrao = %s
+                                    WHERE id = %s
+                                    """,
+                                    (novo_nome, nova_adm, nova_taxa, novo_tipo, imv_id),
+                                )
+                                # Mantém o nome sincronizado nos lançamentos já registrados se o imóvel foi renomeado
+                                nome_antigo = mapa_nomes_originais.get(imv_id)
+                                if nome_antigo and nome_antigo != novo_nome:
+                                    run_exec(
+                                        "UPDATE lancamentos_aluguel SET imovel = %s WHERE imovel = %s",
+                                        (novo_nome, nome_antigo),
+                                    )
+                                atualizados += 1
 
-                if st.button("💾 Salvar Alterações de Retenções", use_container_width=True):
-                    for _, row in editado.iterrows():
-                        run_exec(
-                            """
-                            UPDATE lancamentos_aluguel
-                            SET administradora = %s, valor_bruto = %s, taxa_administradora = %s, outras_exclusoes = %s
-                            WHERE id = %s
-                            """,
-                            (
-                                str(row["administradora"] or ""),
-                                float(row["valor_bruto"]),
-                                float(row["taxa_administradora"]),
-                                float(row["outras_exclusoes"]),
-                                int(row["id"]),
-                            ),
+                        st.session_state["msg_admin_ok"] = (
+                            f"Tabela de imóveis salva ({atualizados} atualizado(s), {excluidos} excluído(s)). "
+                            "O histórico anterior de lançamentos PF/PJ foi preservado."
                         )
-                    st.success("Retenções da administradora atualizadas e base tributável recalculada.")
-                    st.rerun()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erro ao salvar alterações nos imóveis: {exc}")
 
-                tot_bruto_adm = df_adm["valor_bruto"].sum()
-                tot_ret_adm = df_adm["taxa_administradora"].sum()
-                tot_excl_adm = df_adm["outras_exclusoes"].sum()
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Bruto Recebido", brl(tot_bruto_adm))
-                m2.metric("Total Retido p/ Admin", brl(tot_ret_adm), f"{(tot_ret_adm / tot_bruto_adm * 100):.1f}%" if tot_bruto_adm else "0%")
-                m3.metric("Base Líquida p/ IR", brl(max(0.0, tot_bruto_adm - tot_ret_adm - tot_excl_adm)))
+        # 2) CADASTRAR NOVO IMÓVEL + FERRAMENTA DE TRANSIÇÃO NO MEIO DO ANO
+        col_exp1, col_exp2 = st.columns(2)
+        with col_exp1:
+            with st.expander("➕ Cadastrar Novo Imóvel e Administradora", expanded=not bool(imoveis)):
+                with st.form("form_imovel", clear_on_submit=True):
+                    nome_imv = st.text_input("Nome do Imóvel", placeholder="Ex: Studio Copacabana (1/3)")
+                    nome_adm = st.text_input("Nome da Administradora", placeholder="Ex: Housi / Pintas")
+                    c_tx, c_tp = st.columns(2)
+                    taxa_pad = c_tx.number_input("Taxa de Administração Padrão (%)", min_value=0.0, max_value=100.0, step=0.5, format="%.2f")
+                    tipo_pad = c_tp.selectbox("Perfil Atual do Inquilino", ["PF", "PJ"])
+                    btn_imv = st.form_submit_button("Cadastrar Imóvel", use_container_width=True)
+                    if btn_imv:
+                        if not nome_imv.strip():
+                            st.error("Informe o nome do imóvel.")
+                        else:
+                            run_exec(
+                                """
+                                INSERT INTO imoveis_admin (nome_imovel, administradora, taxa_padrao_pct, tipo_inquilino_padrao)
+                                VALUES (%s, %s, %s, %s)
+                                ON CONFLICT (nome_imovel) DO UPDATE SET
+                                    administradora = EXCLUDED.administradora,
+                                    taxa_padrao_pct = EXCLUDED.taxa_padrao_pct,
+                                    tipo_inquilino_padrao = EXCLUDED.tipo_inquilino_padrao
+                                """,
+                                (nome_imv.strip(), nome_adm.strip(), taxa_pad, tipo_pad),
+                            )
+                            st.session_state["msg_admin_ok"] = f"Imóvel '{nome_imv.strip()}' cadastrado com sucesso."
+                            st.rerun()
+
+        with col_exp2:
+            with st.expander("🔄 Transição PF ↔ PJ / Taxa a partir de uma data (lançamentos existentes)", expanded=False):
+                st.caption(
+                    "Use esta opção se você já lançou vários meses de um imóvel e o inquilino trocou de PJ para PF "
+                    "(ou vice-versa) no meio do ano. Os meses anteriores à data escolhida ficam intactos."
+                )
+                nomes_disp = sorted(list({i["nome_imovel"] for i in imoveis} | {l["imovel"] for l in lancamentos}))
+                if not nomes_disp:
+                    st.info("Cadastre um imóvel primeiro.")
+                else:
+                    with st.form("form_transicao_meio_ano"):
+                        imv_trans = st.selectbox("Imóvel que mudou de inquilino/taxa", nomes_disp)
+                        dt_corte = st.date_input(
+                            "Aplicar a partir da data (inclusive)",
+                            value=dt.date(ano_selecionado, 7, 1),
+                            format="DD/MM/YYYY",
+                        )
+                        ct1, ct2 = st.columns(2)
+                        novo_tipo_trans = ct1.selectbox("Novo Tipo a partir desta data", ["PF", "PJ"])
+                        recalc_taxa = ct2.checkbox("Recalcular Taxa Admin (%)")
+                        nova_taxa_trans = st.number_input(
+                            "Nova Taxa (%) (usada se marcar 'Recalcular Taxa')",
+                            min_value=0.0,
+                            max_value=100.0,
+                            value=10.0,
+                            step=0.5,
+                            format="%.2f",
+                        )
+                        atualizar_cad = st.checkbox("Atualizar também o cadastro padrão deste imóvel", value=True)
+                        if st.form_submit_button("Aplicar Transição a partir da Data", use_container_width=True):
+                            if recalc_taxa:
+                                run_exec(
+                                    """
+                                    UPDATE lancamentos_aluguel
+                                    SET tipo_inquilino = %s,
+                                        taxa_administradora = ROUND(valor_bruto * (%s / 100.0), 2),
+                                        irrf_retido_pj = CASE WHEN %s = 'PF' THEN 0.00 ELSE irrf_retido_pj END
+                                    WHERE imovel = %s AND data_recebimento >= %s
+                                    """,
+                                    (novo_tipo_trans, nova_taxa_trans, novo_tipo_trans, imv_trans, dt_corte),
+                                )
+                            else:
+                                run_exec(
+                                    """
+                                    UPDATE lancamentos_aluguel
+                                    SET tipo_inquilino = %s,
+                                        irrf_retido_pj = CASE WHEN %s = 'PF' THEN 0.00 ELSE irrf_retido_pj END
+                                    WHERE imovel = %s AND data_recebimento >= %s
+                                    """,
+                                    (novo_tipo_trans, novo_tipo_trans, imv_trans, dt_corte),
+                                )
+
+                            if atualizar_cad:
+                                if recalc_taxa:
+                                    run_exec(
+                                        """
+                                        UPDATE imoveis_admin
+                                        SET tipo_inquilino_padrao = %s, taxa_padrao_pct = %s
+                                        WHERE nome_imovel = %s
+                                        """,
+                                        (novo_tipo_trans, nova_taxa_trans, imv_trans),
+                                    )
+                                else:
+                                    run_exec(
+                                        """
+                                        UPDATE imoveis_admin
+                                        SET tipo_inquilino_padrao = %s
+                                        WHERE nome_imovel = %s
+                                        """,
+                                        (novo_tipo_trans, imv_trans),
+                                    )
+
+                            st.session_state["msg_admin_ok"] = (
+                                f"Transição aplicada para '{imv_trans}' a partir de {dt_corte.strftime('%d/%m/%Y')} "
+                                f"(novo tipo: {novo_tipo_trans}). Lançamentos anteriores foram preservados."
+                            )
+                            st.rerun()
+
+        st.divider()
+
+        # 3) AJUSTE DIRETO DE RETENÇÕES E TIPO (PF/PJ) NOS LANÇAMENTOS DO ANO
+        st.markdown(f"#### Ajuste Direto de Retenções e Tipo (PF/PJ) nos Lançamentos ({ano_selecionado})")
+        lanc_ano = [l for l in lancamentos if int(l["ano"]) == ano_selecionado]
+        if not lanc_ano:
+            st.info("Lance recebimentos na primeira aba para gerenciar ou ajustar as retenções da administradora.")
+        else:
+            df_adm = pd.DataFrame(lanc_ano)[
+                [
+                    "id",
+                    "data_recebimento",
+                    "imovel",
+                    "tipo_inquilino",
+                    "administradora",
+                    "valor_bruto",
+                    "taxa_administradora",
+                    "outras_exclusoes",
+                    "irrf_retido_pj",
+                ]
+            ].copy()
+            df_adm["valor_bruto"] = df_adm["valor_bruto"].astype(float)
+            df_adm["taxa_administradora"] = df_adm["taxa_administradora"].astype(float)
+            df_adm["outras_exclusoes"] = df_adm["outras_exclusoes"].astype(float)
+            df_adm["irrf_retido_pj"] = df_adm["irrf_retido_pj"].astype(float)
+            df_adm["pct_retido"] = (
+                (df_adm["taxa_administradora"] / df_adm["valor_bruto"].replace(0, 1)) * 100.0
+            ).round(2)
+
+            editado = st.data_editor(
+                df_adm,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["id", "data_recebimento", "imovel", "pct_retido"],
+                key="editor_retencoes_lancamentos",
+                column_config={
+                    "id": st.column_config.NumberColumn("ID", width="small"),
+                    "data_recebimento": "Data",
+                    "imovel": st.column_config.TextColumn("Imóvel", width="large"),
+                    "tipo_inquilino": st.column_config.SelectboxColumn(
+                        "Tipo (PF/PJ)",
+                        options=["PF", "PJ"],
+                        required=True,
+                        width="small",
+                    ),
+                    "administradora": "Administradora",
+                    "valor_bruto": st.column_config.NumberColumn("Bruto (R$)", format="R$ %.2f"),
+                    "taxa_administradora": st.column_config.NumberColumn("Retido Admin (R$)", format="R$ %.2f"),
+                    "outras_exclusoes": st.column_config.NumberColumn("IPTU/Cond. (R$)", format="R$ %.2f"),
+                    "irrf_retido_pj": st.column_config.NumberColumn("IRRF PJ (R$)", format="R$ %.2f"),
+                    "pct_retido": st.column_config.NumberColumn("% Efetivo", format="%.2f%%"),
+                },
+            )
+
+            if st.button("💾 Salvar Alterações de Retenções e Tipo (PF/PJ)", use_container_width=True):
+                for _, row in editado.iterrows():
+                    tipo_l = str(row["tipo_inquilino"]).strip()
+                    if tipo_l not in ("PF", "PJ"):
+                        tipo_l = "PF"
+                    irrf_val = 0.0 if tipo_l == "PF" else float(row["irrf_retido_pj"] or 0.0)
+                    run_exec(
+                        """
+                        UPDATE lancamentos_aluguel
+                        SET tipo_inquilino = %s,
+                            administradora = %s,
+                            valor_bruto = %s,
+                            taxa_administradora = %s,
+                            outras_exclusoes = %s,
+                            irrf_retido_pj = %s
+                        WHERE id = %s
+                        """,
+                        (
+                            tipo_l,
+                            str(row["administradora"] or ""),
+                            float(row["valor_bruto"] or 0.0),
+                            float(row["taxa_administradora"] or 0.0),
+                            float(row["outras_exclusoes"] or 0.0),
+                            irrf_val,
+                            int(row["id"]),
+                        ),
+                    )
+                st.session_state["msg_admin_ok"] = "Retenções e tipos PF/PJ atualizados; DARF e IRPF recalculados."
+                st.rerun()
+
+            tot_bruto_adm = df_adm["valor_bruto"].sum()
+            tot_ret_adm = df_adm["taxa_administradora"].sum()
+            tot_excl_adm = df_adm["outras_exclusoes"].sum()
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Bruto Recebido", brl(tot_bruto_adm))
+            m2.metric("Total Retido p/ Admin", brl(tot_ret_adm), f"{(tot_ret_adm / tot_bruto_adm * 100):.1f}%" if tot_bruto_adm else "0%")
+            m3.metric("Base Líquida p/ IR", brl(max(0.0, tot_bruto_adm - tot_ret_adm - tot_excl_adm)))
 
     # ==========================================================================
     # ABA 3: DARF MENSAL (CARNÊ-LEÃO)
